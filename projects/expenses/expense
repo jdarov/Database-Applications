@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+
+from functools import wraps
+from contextlib import contextmanager
+from textwrap import dedent
+import psycopg2
+import sys
+
+from psycopg2 import extras
+
+CREATE_EXPENSES = (
+"""
+CREATE TABLE IF NOT EXISTS expenses (
+    id serial PRIMARY KEY,
+    amount numeric(10,2) NOT NULL,
+    memo text NOT NULL,
+    created_on DATE NOT NULL DEFAULT NOW()
+);
+"""
+)
+
+_TABLE_NAME = 'expenses'
+
+def ensure_table(table_name, create_table):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            if not hasattr(self, '_ensured_tables'):
+                self._ensured_tables = set()
+            if table_name not in self._ensured_tables:
+                with self._database_connect() as connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute(create_table)
+                self._ensured_tables.add(table_name)
+            return fn(self, *args, **kwargs)
+        return wrapper
+    return decorator
+class ExpenseData:
+
+    def __init__(self):
+        self._DATABASE = 'expenses'
+
+    @contextmanager
+    def _database_connect(self):
+        try:
+            connection = psycopg2.connect(dbname=self._DATABASE)
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+    
+    def _display_expenses(self, expenses):
+        for expense in expenses:
+            columns = [
+                str(expense["id"]).rjust(3),
+                str(expense["created_on"]),
+                str(expense["amount"]).rjust(7),
+                str(expense['memo'])
+            ]
+            print(" | ".join(columns))
+    
+    def _display_count(self, row_count):
+        if not row_count:
+            return "There are no expenses."
+        
+        return ("There is 1 expense" if row_count == 1
+                else f"There are {row_count} expenses")
+    
+    def _display_total(self, expenses):
+        print("-"*50)
+        total_prices = sum(expense['amount'] for expense in expenses)
+        print("Total" + f"{total_prices:.2f}".rjust(21))
+
+    @ensure_table(_TABLE_NAME, CREATE_EXPENSES)
+    def list_expenses(self):
+        with self._database_connect() as connection:
+            with connection.cursor(cursor_factory=extras.DictCursor) as cursor:
+                cursor.execute('SELECT * FROM expenses ORDER BY created_on ASC;')
+                expenses = cursor.fetchall()
+
+        print(self._display_count(len(expenses)))
+        if expenses:
+            self._display_expenses(expenses)
+            self._display_total(expenses)
+
+    @ensure_table(_TABLE_NAME, CREATE_EXPENSES)
+    def add_expense(self, amount, memo):
+        with self._database_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute('INSERT INTO expenses ' \
+                '(amount, memo) ' \
+                'VALUES ' \
+                '(%s, %s);', (amount, memo))
+
+    @ensure_table(_TABLE_NAME, CREATE_EXPENSES)
+    def search_expenses(self, search_term):
+        with self._database_connect() as connection:
+            with connection.cursor(cursor_factory=extras.DictCursor) as cursor:
+                query = """
+                        SELECT * FROM expenses
+                        WHERE memo ILIKE '%%' || %s || '%%';
+                        """
+                cursor.execute(query, (search_term))
+                
+                matching_expenses = cursor.fetchall()
+
+        print(self._display_count(len(matching_expenses)))
+        self._display_expenses(matching_expenses)
+
+    @ensure_table(_TABLE_NAME, CREATE_EXPENSES)
+    def delete_expense(self, delete_id):
+        with self._database_connect() as connection:
+            with connection.cursor(cursor_factory=extras.DictCursor) as cursor:
+                query = (
+                    """
+                    SELECT * FROM expenses
+                    WHERE id = %s;
+                    """
+                )
+                delete_expense = (
+                    """
+                    DELETE FROM expenses WHERE id = %s
+                    """
+                )
+                id = delete_id.pop()
+                cursor.execute(query, id)
+                expense = cursor.fetchone()
+                
+                if not expense:
+                    print(f"There is no expense with id '{id}'")
+                    return
+                
+                print("The following expense has been deleted:")
+                self._display_expenses([expense])
+
+                cursor.execute(delete_expense, id)
+
+    @ensure_table(_TABLE_NAME, CREATE_EXPENSES)
+    def delete_all_expenses(self):
+        with self._database_connect() as connection:
+            with connection.cursor() as cursor:
+                delete_all = (
+                """
+                DELETE FROM expenses;
+                """
+                )
+                reset_id = (
+                """
+                ALTER SEQUENCE expenses_id_seq RESTART;
+                """
+                )
+                cursor.execute(delete_all)
+                cursor.execute(reset_id)
+        print("All expenses have been deleted.")
+
+class CLI:
+
+    def __init__(self):
+        self.application = ExpenseData()
+        
+    
+    def _display_help(self):
+        print(dedent("""
+            An expense recording system
+
+            Commands:
+
+            add AMOUNT MEMO - record a new expense
+            clear - delete all expenses
+            list - list all expenses
+            delete NUMBER - remove expense with id NUMBER
+            search QUERY - list expenses with a matching memo field
+        """).strip("\n"))
+
+    def run(self, args):
+        if not args:
+            command = None
+        else:
+            command = args.pop(0)
+
+        match command:
+            case "add":
+                if len(args) < 2:
+                    print("You must provide an amount and a memo")
+                    return
+                amount, memo = args
+                self.application.add_expense(amount, memo)
+            case "list":
+                self.application.list_expenses()
+            case "search":
+                if len(args) != 1:
+                    print("You must provide a single search term")
+                    return
+                search_term = args
+                self.application.search_expenses(search_term)
+            case "delete":
+                if len(args) != 1:
+                    print("You must provide one id field to delete")
+                    return
+                delete_id = args
+                self.application.delete_expense(delete_id)
+            case "clear":
+                user_input = input("This will remove all expenses. Are you sure? (enter y to confirm) ")
+                if user_input.lower() == 'y':
+                    self.application.delete_all_expenses()
+            case _:
+                self._display_help()
+            
+if __name__ == '__main__':
+    cli = CLI()
+    cli.run(sys.argv[1:])
+
